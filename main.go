@@ -42,10 +42,14 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
+const defaultSystem = "你是一个有用的助手。"
+
 func main() {
 	model := flag.String("model", getenv("OPENAI_MODEL", "doubao-pro-4k"), "模型名称")
 	baseURL := flag.String("base-url", getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"), "API base URL")
 	apiKey := flag.String("key", getenv("OPENAI_API_KEY", ""), "API Key (也可用 OPENAI_API_KEY 环境变量)")
+	system := flag.String("system", defaultSystem, "系统提示词")
+	prompt := flag.String("prompt", "", "一次性提问后退出（不进入交互模式；stdout 只输出回答）")
 	flag.Parse()
 
 	if *apiKey == "" {
@@ -54,7 +58,25 @@ func main() {
 	}
 
 	client := &http.Client{}
-	history := []Message{{Role: "system", Content: "你是一个有用的助手。"}}
+
+	question := strings.TrimSpace(*prompt)
+	if question == "" && !isTerminal(os.Stdin) {
+		q, err := readQuestion(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "错误: 读取标准输入失败: %v\n", err)
+			os.Exit(1)
+		}
+		question = q
+	}
+	if question != "" {
+		if err := runOnce(client, *baseURL, *apiKey, *model, *system, question, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "请求失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	history := []Message{{Role: "system", Content: *system}}
 
 	fmt.Printf("go-chat-cli  (模型: %s, 端点: %s)\n", *model, *baseURL)
 	fmt.Println("输入 /reset 清空对话, /exit 退出")
@@ -75,7 +97,7 @@ func main() {
 			return
 		}
 		if input == "/reset" {
-			history = []Message{{Role: "system", Content: "你是一个有用的助手。"}}
+			history = []Message{{Role: "system", Content: *system}}
 			fmt.Println("[对话已清空]")
 			continue
 		}
@@ -97,6 +119,11 @@ func main() {
 
 // streamChat 发起流式请求,把 delta 打印到 stdout,返回完整回复
 func streamChat(client *http.Client, baseURL, apiKey, model string, history []Message) (string, error) {
+	return streamChatTo(os.Stdout, client, baseURL, apiKey, model, history)
+}
+
+// streamChatTo 与 streamChat 相同,但把流式增量写到指定 writer,便于非交互模式与测试复用
+func streamChatTo(out io.Writer, client *http.Client, baseURL, apiKey, model string, history []Message) (string, error) {
 	url := strings.TrimRight(baseURL, "/") + "/chat/completions"
 	body := chatRequest{Model: model, Messages: history, Stream: true}
 	buf, _ := json.Marshal(body)
@@ -144,12 +171,54 @@ func streamChat(client *http.Client, baseURL, apiKey, model string, history []Me
 		if len(chunk.Choices) > 0 {
 			delta := chunk.Choices[0].Delta.Content
 			if delta != "" {
-				fmt.Print(delta)
+				fmt.Fprint(out, delta)
 				full.WriteString(delta)
 			}
 		}
 	}
 	return full.String(), scanner.Err()
+}
+
+// buildHistory 组装一次性请求的消息:系统提示词为空时回落到默认值
+func buildHistory(system, question string) []Message {
+	sys := strings.TrimSpace(system)
+	if sys == "" {
+		sys = defaultSystem
+	}
+	return []Message{
+		{Role: "system", Content: sys},
+		{Role: "user", Content: question},
+	}
+}
+
+// runOnce 非交互执行一次问答:只把回答写进 out,不打印 banner 与提示符
+func runOnce(client *http.Client, baseURL, apiKey, model, system, question string, out io.Writer) error {
+	full, err := streamChatTo(out, client, baseURL, apiKey, model, buildHistory(system, question))
+	if err != nil {
+		return err
+	}
+	if !strings.HasSuffix(full, "\n") {
+		fmt.Fprintln(out)
+	}
+	return nil
+}
+
+// readQuestion 把管道/重定向进来的内容当作一个问题,保留内部换行并去掉首尾空白
+func readQuestion(r io.Reader) (string, error) {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// isTerminal 判断标准输入是否连着终端;判断不了时按交互模式处理,避免误把用户卡住
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func getenv(key, fallback string) string {
